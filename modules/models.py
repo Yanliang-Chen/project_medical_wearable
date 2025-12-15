@@ -28,23 +28,61 @@ class PPG2ECG(nn.Module):
         super(PPG2ECG, self).__init__()
         self.use_stn = use_stn
         self.use_attention = use_attention
-        # build main transformer
-        self.main = nn.Sequential(
-            # encoder
+
+        # --- 1. PPG Encoder (Split from original main) ---
+        # Output shape calculation:
+        # Input: 200 -> /2 -> 100 -> /1 -> 100 -> /2 -> 50 -> /1 -> 50 -> /2 -> 25
+        # Final Output: [Batch, 512, 25]
+        self.ppg_encoder = nn.Sequential(
             nn.Conv1d(1, 32, kernel_size=31, stride=2, padding=15),
             nn.PReLU(32),
+            nn.Dropout(0.2),  # <--- 新增
+
             nn.Conv1d(32, 64, 31, 1, 15),
             nn.PReLU(64),
+            nn.Dropout(0.2),  # <--- 新增
+
             nn.Conv1d(64, 128, 31, 2, 15),
             nn.PReLU(128),
+            nn.Dropout(0.2),  # <--- 新增
+
             nn.Conv1d(128, 256, 31, 1, 15),
             nn.PReLU(256),
+            nn.Dropout(0.2),  # <--- 新增
+
             nn.Conv1d(256, 512, 31, 2, 15),
             nn.PReLU(512),
-            # decoder
-            nn.ConvTranspose1d(
-                512, 256, kernel_size=31, stride=2,
-                padding=15, output_padding=1),
+        )
+
+        # --- 2. ACC Encoder (New Added) ---
+        # Input: [Batch, 3, 200]
+        # We need to downsample 200 -> 25 to match PPG Encoder
+        self.acc_encoder = nn.Sequential(
+            nn.Conv1d(3, 64, kernel_size=5, stride=2, padding=2),
+            nn.BatchNorm1d(64),
+            nn.ELU(),
+            nn.Dropout(0.2),  # <--- 新增
+
+            nn.Conv1d(64, 128, kernel_size=5, stride=2, padding=2),
+            nn.BatchNorm1d(128),
+            nn.ELU(),
+            nn.Dropout(0.2),  # <--- 新增
+
+            nn.Conv1d(128, 256, kernel_size=5, stride=2, padding=2),
+            nn.BatchNorm1d(256),
+            nn.ELU()
+        )
+        # Final Output: [Batch, 256, 25]
+
+        # --- 3. Fusion Layer (New Added) ---
+        # Input: PPG(512) + ACC(256) = 768 channels
+        # Output: 512 channels (to feed into decoder)
+        self.fusion_layer = nn.Conv1d(512 + 256, 512, kernel_size=1)
+
+        # --- 4. Decoder (Split from original main) ---
+        # Input: [Batch, 512, 25] -> Upsample back to 200
+        self.decoder = nn.Sequential(
+            nn.ConvTranspose1d(512, 256, kernel_size=31, stride=2, padding=15, output_padding=1),
             nn.PReLU(256),
             nn.ConvTranspose1d(256, 128, 31, 1, 15),
             nn.PReLU(128),
@@ -55,6 +93,7 @@ class PPG2ECG(nn.Module):
             nn.ConvTranspose1d(32, 1, 31, 2, 15, 1),
             nn.Tanh(),
         )
+
         # build stn (optional)
         if use_stn:
             # pylint: disable=not-callable
@@ -78,6 +117,7 @@ class PPG2ECG(nn.Module):
             )
             self.stn_fc[3].weight.data.zero_()
             self.stn_fc[3].bias.data = torch.FloatTensor([1, 0, 1, 0])
+
         # build attention network (optional)
         if use_attention:
             self.attn = nn.Sequential(
@@ -119,21 +159,47 @@ class PPG2ECG(nn.Module):
             if isinstance(m, nn.Conv1d) or isinstance(m, nn.ConvTranspose1d):
                 nn.init.xavier_normal_(m.weight.data)
 
-    def forward(self, x):
+    def forward(self, x, acc=None):
+        # x is PPG input: [Batch, 1, 200]
         x1 = x
-        # whether to use stn
+
+        # 1. STN Module
         if self.use_stn:
             x2 = self.stn(x1)
         else:
             x2 = x
-        # whether to use attention network
+
+        # 2. Attention Module
         if self.use_attention:
-            attn_weights = F.softmax(self.attn(x2), dim=2)*self.attn_len
-            x3 = x2*attn_weights
+            attn_weights = F.softmax(self.attn(x2), dim=2) * self.attn_len
+            x3 = x2 * attn_weights
         else:
             x3 = x2
-        # main transformer
-        x4 = self.main(x3)
+
+        # 3. PPG Encoder
+        feat_ppg = self.ppg_encoder(x3)  # [Batch, 512, 25]
+
+        # 4. ACC Integration (New)
+        if acc is not None:
+            # acc input: [Batch, 3, 200]
+            feat_acc = self.acc_encoder(acc)  # [Batch, 256, 25]
+
+            # Check dimensions match before concat
+            if feat_ppg.shape[2] != feat_acc.shape[2]:
+                raise RuntimeError(f"Shape mismatch! PPG len: {feat_ppg.shape[2]}, ACC len: {feat_acc.shape[2]}")
+
+            # Concatenate
+            feat_cat = torch.cat([feat_ppg, feat_acc], dim=1)  # [Batch, 768, 25]
+
+            # Fuse channels back to 512
+            feat_fused = self.fusion_layer(feat_cat)  # [Batch, 512, 25]
+        else:
+            # Fallback if no ACC provided
+            feat_fused = feat_ppg
+
+        # 5. Decoder
+        x4 = self.decoder(feat_fused)
+
         return {'output': x4, 'output_stn': x2}
 
 
@@ -148,12 +214,14 @@ class PPG2ECG_BASELINE_LSTM(nn.Module):
                                dropout=self.dropout, batch_first=True,
                                bidirectional=True)
         output_size = input_size
-        self.decoder = nn.LSTM(self.hidden_size*2, output_size,
+        self.decoder = nn.LSTM(self.hidden_size * 2, output_size,
                                self.num_layers, batch_first=True,
                                bidirectional=True)
-        self.linear = nn.Linear(output_size*2, output_size)
+        self.linear = nn.Linear(output_size * 2, output_size)
 
     def forward(self, x):
+        # LSTM model currently doesn't support ACC, so we ignore acc arg if passed via *args or **kwargs
+        # But to match signature we can modify it or handle it in Trainer
         x = x.view(x.size(0), -1, self.input_size)
         encoded_output, (h_n, c_n) = self.encoder(x, None)
         encoded_output = nn.ReLU()(encoded_output)

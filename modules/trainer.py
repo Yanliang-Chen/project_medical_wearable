@@ -16,7 +16,6 @@ from modules.models import (PPG2ECG_BASELINE_LSTM, PPG2ECG)
 from modules.loss import QRSLoss
 from modules.util import signal2waveform, dict2table
 
-
 FLAGS = flags.FLAGS
 
 
@@ -68,7 +67,9 @@ class Trainer(object):
                                  use_stn=FLAGS.stn,
                                  use_attention=FLAGS.attn).to(self.device)
         # optim
-        self.opt = optim.Adam(self.model.parameters(), lr=FLAGS.lr)
+        # 加入 weight_decay (L2 正则化) 防止过拟合
+        self.opt = optim.Adam(self.model.parameters(), lr=FLAGS.lr, weight_decay=1e-4)
+
         # qrsloss
         if FLAGS.qrsloss:
             self.qrsloss = QRSLoss(beta=FLAGS.qrs_beta)
@@ -77,27 +78,48 @@ class Trainer(object):
         # learning rate scheduler
         if FLAGS.lr_sched:
             self.scheduler = optim.lr_scheduler.CosineAnnealingLR(
-                self.opt, FLAGS.epoch//10)
+                self.opt, FLAGS.epoch // 10)
         else:
             self.scheduler = None
 
     def train(self, batch, iter):
-        ppg, ecg = batch['ppg'].to(self.device), batch['ecg'].to(self.device)
+        ppg = batch['ppg'].to(self.device)
+        ecg = batch['ecg'].to(self.device)
         exp_rpeaks = batch['exp_rpeaks'].to(self.device)
+
+        # ============================================================
+        # [Ablation Study / 消融实验修改]
+        # 强制将 acc 设为 None，以此来屏蔽 ACC 数据
+        # 这样模型会走 "else" 分支，只使用 PPG 编码器
+        # ============================================================
+        acc = None
+        # 原代码 (已注释 - 正常训练时请恢复):
+        # acc = batch.get('acc')
+        # if acc is not None:
+        #     acc = acc.to(self.device)
+        # ============================================================
+
         loss = {}
         self.opt.zero_grad()
-        out_dict = self.model(ppg)
+
+        # 传递 acc=None，模型将只使用 PPG
+        out_dict = self.model(ppg, acc=acc)
         output = out_dict['output']
+
         l1_loss = F.l1_loss(output, ecg)
         loss['train/L1'] = l1_loss.item()
+
         if self.qrsloss is not None:
             qrs_loss = self.qrsloss(output, ecg, exp_rpeaks)
             loss['train/QRS_L1'] = qrs_loss.item()
             qrs_loss.backward()
         else:
             l1_loss.backward()
+
+        # 梯度裁剪 (防止梯度爆炸)
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
         self.opt.step()
-        # write scalar
+
         for name, value in loss.items():
             self.tbwriter.add_scalar(name, value, iter)
 
@@ -106,76 +128,123 @@ class Trainer(object):
         running_loss = 0
         running_qrs_loss = 0
         len_test_set = len(self.test_loader.dataset)
-        pbar = tqdm(self.test_loader,
-                    dynamic_ncols=True,
-                    desc='Testing')
+
+        pbar = tqdm(self.test_loader, dynamic_ncols=True, desc='Testing')
         for batch in pbar:
             ppg = batch['ppg'].to(self.device)
             ecg = batch['ecg'].to(self.device)
             exp_rpeaks = batch['exp_rpeaks'].to(self.device)
+
+            # ============================================================
+            # [Ablation Study / 消融实验修改]
+            # 测试时也必须屏蔽 ACC，保证公平对比
+            # ============================================================
+            acc = None
+            # 原代码 (已注释 - 正常训练时请恢复):
+            # acc = batch.get('acc')
+            # if acc is not None:
+            #     acc = acc.to(self.device)
+            # ============================================================
+
             loss = {}
+
             with torch.no_grad():
-                out_dict = self.model(ppg)
+                # 传递 acc=None
+                out_dict = self.model(ppg, acc=acc)
                 output = out_dict['output']
+
                 l1_loss = F.l1_loss(output, ecg)
                 loss['test/L1'] = l1_loss.item()
+
                 if self.qrsloss is not None:
                     qrs_loss = self.qrsloss(output, ecg, exp_rpeaks)
                     loss['test/QRS_L1'] = qrs_loss.item()
+
             running_loss += loss['test/L1']
-            running_qrs_loss += loss['test/QRS_L1']
+            if self.qrsloss is not None:
+                running_qrs_loss += loss.get('test/QRS_L1', 0)
+
         pbar.close()
-        # write scalar
+
         running_loss /= len_test_set
         running_qrs_loss /= len_test_set
+
         self.tbwriter.add_scalar('test/L1', running_loss, iter)
         self.tbwriter.add_scalar('test/QRS_L1', running_qrs_loss, iter)
-        # save best_checkpoint
+
         if running_loss < best["L1"]:
             best["L1"] = running_loss
             self.tbwriter.add_scalar('test/best_L1', running_loss, iter)
             if self.qrsloss is None:
                 self.best_checkpoint = {
-                    'epoch': epoch+1,
-                    'net': self.model.state_dict(),
+                    'epoch': epoch + 1,
+                    'net': self.model.state_dict()
                 }
+
         if running_qrs_loss < best["QRS_L1"]:
             best["QRS_L1"] = running_qrs_loss
-            self.tbwriter.add_scalar(
-                'test/best_QRS_L1', running_qrs_loss, iter)
+            self.tbwriter.add_scalar('test/best_QRS_L1', running_qrs_loss, iter)
             if self.qrsloss is not None:
                 self.best_checkpoint = {
-                    'epoch': epoch+1,
-                    'net': self.model.state_dict(),
+                    'epoch': epoch + 1,
+                    'net': self.model.state_dict()
                 }
+
         self.model.train()
 
     def visualize(self, epoch, iter):
         self.model.eval()
-        pbar = tqdm(self.visual_loader,
-                    dynamic_ncols=True,
-                    desc='Visualizing')
+        pbar = tqdm(self.visual_loader, dynamic_ncols=True, desc='Visualizing')
+
         for batch in pbar:
             with torch.no_grad():
                 ppg = batch['ppg'].to(self.device)
                 ecg = batch['ecg'].to(self.device)
+
+                # ============================================================
+                # [Ablation Study / 消融实验修改]
+                # 可视化时也屏蔽 ACC
+                # ============================================================
+                acc = None
+                # 原代码 (已注释 - 正常训练时请恢复):
+                # acc = batch.get('acc')
+                # if acc is not None:
+                #     acc = acc.to(self.device)
+                # ============================================================
+
                 path = os.path.basename(batch['path'][0])
-                out_dict = self.model(ppg)
+
+                # 传递 acc=None
+                out_dict = self.model(ppg, acc=acc)
                 output = out_dict['output']
-                output_stn = out_dict['output_stn']
+
                 ppg_waveform = signal2waveform(ppg.squeeze().cpu().numpy())
                 ecg_waveform = signal2waveform(ecg.squeeze().cpu().numpy())
                 out_waveform = signal2waveform(output.squeeze().cpu().numpy())
-                out_stn_waveform = signal2waveform(
-                    output_stn.squeeze().cpu().numpy())
-                concat_img = np.concatenate([
+
+                # 只有当 STN 存在并返回了结果时才绘制它
+                imgs_to_concat = [
                     ppg_waveform, np.ones((ppg_waveform.shape[0], 25)),
-                    out_stn_waveform, np.ones((ppg_waveform.shape[0], 25)),
+                ]
+
+                if 'output_stn' in out_dict:
+                    output_stn = out_dict['output_stn']
+                    out_stn_waveform = signal2waveform(output_stn.squeeze().cpu().numpy())
+                    imgs_to_concat.extend([
+                        out_stn_waveform, np.ones((ppg_waveform.shape[0], 25))
+                    ])
+
+                imgs_to_concat.extend([
                     out_waveform, np.ones((ppg_waveform.shape[0], 25)),
                     ecg_waveform
-                ], axis=1)
+                ])
+
+                concat_img = np.concatenate(imgs_to_concat, axis=1)
+
                 self.tbwriter.add_image(
-                    'waveform/{}'.format(path), concat_img, iter,
+                    f"waveform/{path}",
+                    concat_img,
+                    iter,
                     dataformats='HW'
                 )
         pbar.close()
@@ -188,28 +257,29 @@ class Trainer(object):
         best = {'L1': 100000, 'QRS_L1': 100000}
         self.best_checkpoint = None
         iters = 1
-        pbar = tqdm(total=self.epoch*len(self.train_loader),
+        pbar = tqdm(total=self.epoch * len(self.train_loader),
                     dynamic_ncols=True)
         for epoch in range(self.epoch):
-            self.tbwriter.add_scalar('train/epoch', epoch+1, iters)
+            self.tbwriter.add_scalar('train/epoch', epoch + 1, iters)
             self.model.train()
             for batch in self.train_loader:
                 self.train(batch, iters)
                 iters += 1
                 pbar.update(1)
-            if epoch % self.eval_step == 0 or epoch == self.epoch-1:
+            if epoch % self.eval_step == 0 or epoch == self.epoch - 1:
                 self.test(best, epoch, iters)
                 self.visualize(epoch, iters)
-            if epoch % self.save_step == 0 or epoch == self.epoch-1:
+            if epoch % self.save_step == 0 or epoch == self.epoch - 1:
                 self.save_checkpoint(
                     {
-                        'epoch': epoch+1,
+                        'epoch': epoch + 1,
                         'net': self.model.state_dict()
                     },
                     self.save_path,
-                    '{}'.format(epoch+1)
+                    '{}'.format(epoch + 1)
                 )
             if self.scheduler:
                 self.scheduler.step()
         self.tbwriter.close()
-        self.save_checkpoint(self.best_checkpoint, self.save_path, 'best')
+        if self.best_checkpoint:
+            self.save_checkpoint(self.best_checkpoint, self.save_path, 'best')
