@@ -1,0 +1,4 @@
+Signal,Mean HR (bpm),SDNN (s),RMSSD (s)
+Ground Truth ECG,76.95852534562212,0.21500000000000008,0.43000000000000016
+Reconstructed ECG (Proposed),,,
+Reconstructed ECG (LSTM),,,
