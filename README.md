@@ -1,6 +1,5 @@
 # Project Medical Wearables
 
-A deep-learning project for **ECG reconstruction from PPG signals** with a preliminary **rule-based sleep monitoring** pipeline for wearable health applications.
 
 ## Overview
 
@@ -39,8 +38,7 @@ project_medical_wearable/
 └── LICENSE               # MIT license
 ```
 ## Task Description
-
-The main task is to reconstruct ECG from PPG as a supervised sequence-to-sequence problem.
+as a supervised sequence-to-sequence problem.
 
 ### Input
 - PPG signal segments
